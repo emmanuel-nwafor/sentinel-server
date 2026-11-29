@@ -432,11 +432,11 @@ OPERATIONAL PLAYBOOK:
                             "Turn this into an 𝕏 thread",
                             "Check my connected accounts",
                         ]
-                        if "emstack.online" in reply_text.lower() or "website" in reply_text.lower():
+                        if "website" in reply_text.lower() or last_browsed_site:
                             actions = [
-                                "Draft post spotlighting GoEatOne",
-                                "Write 𝕏 thread on my backend architecture",
-                                "How should I position my services?",
+                                "Draft a post from this site",
+                                "Turn key takeaways into an 𝕏 thread",
+                                "Extract core value propositions",
                             ]
 
                         return CopilotChatResponse(
