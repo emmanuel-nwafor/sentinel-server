@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 from urllib.parse import urlencode
@@ -11,6 +12,8 @@ from backend.tools.publishers.base import (
     OAuthTokenBundle,
     SocialPublishError,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class LinkedInPublisher(BaseSocialPublisher):
