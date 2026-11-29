@@ -54,7 +54,7 @@ async def upload_media_file(
     return MediaAsset(
         type=media_type,
         url=public_url,
-        provider="cloudinary",
+        provider="cloudinary" if cloudinary_tool.is_configured else "dispatch_storage",
         public_id=unique_filename,
         thumbnail_url=public_url if media_type == "image" else None,
     )
