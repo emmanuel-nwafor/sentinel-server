@@ -92,6 +92,7 @@ class PostDetailResponse(BaseModel):
     workspace: WorkspaceType
     status: PostStatus
     original_prompt: str
+    target_platforms: List[str] = Field(default_factory=list)
     linkedin_text: Optional[str] = None
     linkedin_hashtags: List[str] = Field(default_factory=list)
     x_text: Optional[str] = None

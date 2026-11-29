@@ -797,9 +797,16 @@ async def list_post_comments(
     comments_data = list(meta.get("audience_comments", []))
 
     # Live sync from LinkedIn Social Actions API if post has remote_post_id on LinkedIn
-    remote_post_id = meta.get("remote_post_id") or meta.get("published_url")
-    is_linkedin = (
-        meta.get("published_platform") == "linkedin"
+    li_publish_info = (post.publish_results or {}).get("linkedin", {}) if isinstance(post.publish_results, dict) else {}
+    remote_post_id = (
+        li_publish_info.get("remote_post_id")
+        or meta.get("remote_post_id")
+        or meta.get("published_url")
+        or li_publish_info.get("post_url")
+    )
+    is_linkedin = bool(
+        li_publish_info.get("success")
+        or meta.get("published_platform") == "linkedin"
         or post.linkedin_variant is not None
         or (remote_post_id and "urn:li:" in str(remote_post_id))
     )
@@ -951,10 +958,17 @@ async def add_post_comment(
     post.metadata_info = meta
 
     # Live dispatch to LinkedIn if post was published to LinkedIn
-    remote_post_id = meta.get("remote_post_id") or meta.get("published_url")
-    is_linkedin = (
-        meta.get("published_platform") == "linkedin"
-        or "linkedin" in (post.target_platforms or [])
+    li_publish_info = (post.publish_results or {}).get("linkedin", {}) if isinstance(post.publish_results, dict) else {}
+    remote_post_id = (
+        li_publish_info.get("remote_post_id")
+        or meta.get("remote_post_id")
+        or meta.get("published_url")
+        or li_publish_info.get("post_url")
+    )
+    is_linkedin = bool(
+        li_publish_info.get("success")
+        or meta.get("published_platform") == "linkedin"
+        or post.linkedin_variant is not None
         or (remote_post_id and "urn:li:" in str(remote_post_id))
     )
     if is_linkedin and remote_post_id:
