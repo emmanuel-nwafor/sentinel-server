@@ -56,12 +56,25 @@ def serialize_post_model(post: PostModel, user_id: Optional[uuid.UUID] = None) -
     liked_user_ids = meta.get("liked_user_ids", [])
     is_liked = str(user_id) in liked_user_ids if user_id else False
 
+    # Extract target platforms from real publish results or stored variants
+    target_platforms = []
+    if post.publish_results and isinstance(post.publish_results, dict):
+        target_platforms = list(post.publish_results.keys())
+    if not target_platforms:
+        if linkedin_dict.get("formatted_text"):
+            target_platforms.append("linkedin")
+        if x_dict.get("formatted_text"):
+            target_platforms.append("x")
+        if ig_dict.get("formatted_text"):
+            target_platforms.append("instagram")
+
     return PostDetailResponse(
         id=str(post.id),
         user_id=str(post.user_id),
         workspace=WorkspaceType(post.workspace),
         status=PostStatus(post.status),
         original_prompt=post.original_prompt,
+        target_platforms=target_platforms,
         linkedin_text=linkedin_dict.get("formatted_text"),
         linkedin_hashtags=linkedin_dict.get("hashtags", []),
         x_text=x_dict.get("formatted_text"),
@@ -185,9 +198,12 @@ async def copilot_chat(
         connected_profiles_info=profiles_info,
         user_context=user_context,
         recent_posts_info=recent_posts_info,
+        uow=uow,
+        user_id=current_user.id,
+        publishing_service=publishing_service,
     )
 
-    # Autonomous Direct Social Publishing Detection
+    # Fallback Autonomous Direct Social Publishing Detection (if agent returned a plan without calling publish_post_to_social)
     msg_lower = request.message.lower()
     auto_publish_triggers = [
         "automatically post", "auto post", "publish it to", "post it to",
@@ -196,12 +212,14 @@ async def copilot_chat(
     ]
     should_auto_publish = any(t in msg_lower for t in auto_publish_triggers)
 
-    if should_auto_publish and res.plan:
+    if should_auto_publish and res.plan and not res.auto_dispatched:
         target_plat = "linkedin"
         if "twitter" in msg_lower or " x" in msg_lower or msg_lower.startswith("x "):
             target_plat = "x"
         elif "instagram" in msg_lower:
             target_plat = "instagram"
+        elif "youtube" in msg_lower:
+            target_plat = "youtube"
 
         # Check if user has this platform connected
         has_plat = any(p.get("platform") == target_plat and p.get("is_active") for p in profiles_info)
@@ -210,7 +228,7 @@ async def copilot_chat(
                 # Prepare platform-specific text payload
                 post_text = ""
                 post_tags = []
-                if target_plat == "linkedin":
+                if target_plat in ("linkedin", "youtube"):
                     post_text = f"{res.plan.linkedin.headline}\n\n{res.plan.linkedin.body}\n\n{res.plan.linkedin.call_to_action}".strip()
                     post_tags = res.plan.linkedin.hashtags or []
                 elif target_plat == "x":
@@ -233,6 +251,7 @@ async def copilot_chat(
                     linkedin_variant={"formatted_text": post_text, "hashtags": post_tags} if target_plat == "linkedin" else None,
                     x_variant={"formatted_text": post_text, "hashtags": post_tags} if target_plat == "x" else None,
                     instagram_variant={"formatted_text": post_text, "hashtags": post_tags} if target_plat == "instagram" else None,
+                    media=agent._build_media_payload(request.media_url),
                     metadata_info={"created_via": "autonomous_copilot"},
                 )
 
@@ -240,7 +259,7 @@ async def copilot_chat(
                     uow=uow,
                     user_id=current_user.id,
                     post=new_post,
-                    target_platforms=[target_plat],
+                    target_platforms=[SocialPlatform(target_plat)],
                 )
 
                 if final_status in (PostStatus.PUBLISHED, PostStatus.PARTIALLY_PUBLISHED):
