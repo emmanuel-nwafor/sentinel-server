@@ -33,6 +33,42 @@ class TikTokPublisher(BaseSocialPublisher):
     ]
 
     @property
+    def is_sandbox(self) -> bool:
+        return bool(
+            getattr(settings, "TIKTOK_IS_SANDBOX", False)
+            or (settings.TIKTOK_CLIENT_KEY and settings.TIKTOK_CLIENT_KEY.startswith("sb"))
+        )
+
+    @property
+    def auth_url(self) -> str:
+        # Standard TikTok v2 authorize works for sandbox client keys as well
+        return "https://www.tiktok.com/v2/auth/authorize/"
+
+    @property
+    def token_url(self) -> str:
+        return (
+            "https://open-sandbox.tiktokapis.com/v2/oauth/token/"
+            if self.is_sandbox
+            else "https://open.tiktokapis.com/v2/oauth/token/"
+        )
+
+    @property
+    def userinfo_url(self) -> str:
+        return (
+            "https://open-sandbox.tiktokapis.com/v2/user/info/"
+            if self.is_sandbox
+            else "https://open.tiktokapis.com/v2/user/info/"
+        )
+
+    @property
+    def video_init_url(self) -> str:
+        return (
+            "https://open-sandbox.tiktokapis.com/v2/post/publish/video/init/"
+            if self.is_sandbox
+            else "https://open.tiktokapis.com/v2/post/publish/video/init/"
+        )
+
+    @property
     def platform(self) -> SocialPlatform:
         return SocialPlatform.TIKTOK
 
@@ -40,7 +76,7 @@ class TikTokPublisher(BaseSocialPublisher):
         return bool(settings.TIKTOK_CLIENT_KEY and settings.TIKTOK_CLIENT_SECRET)
 
     def build_authorization_url(self, state: str, redirect_uri: Optional[str] = None) -> str:
-        client_key = settings.TIKTOK_CLIENT_KEY or "awjdygcaapdq9hcf"
+        client_key = settings.TIKTOK_CLIENT_KEY or "sbawp4jk7lu6oooi0h"
         target_redirect = redirect_uri or settings.TIKTOK_REDIRECT_URI
         params = {
             "client_key": client_key,
@@ -49,7 +85,7 @@ class TikTokPublisher(BaseSocialPublisher):
             "redirect_uri": target_redirect,
             "state": state,
         }
-        return f"{self.OAUTH_AUTH_URL}?{urlencode(params)}"
+        return f"{self.auth_url}?{urlencode(params)}"
 
     async def exchange_code_for_tokens(
         self, code: str, redirect_uri: Optional[str] = None
@@ -61,7 +97,7 @@ class TikTokPublisher(BaseSocialPublisher):
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             token_resp = await client.post(
-                self.OAUTH_TOKEN_URL,
+                self.token_url,
                 data={
                     "client_key": settings.TIKTOK_CLIENT_KEY,
                     "client_secret": settings.TIKTOK_CLIENT_SECRET,
@@ -71,6 +107,20 @@ class TikTokPublisher(BaseSocialPublisher):
                 },
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
+
+            # Fallback to standard URL if sandbox URL 404s/fails
+            if token_resp.status_code != 200 and self.is_sandbox:
+                token_resp = await client.post(
+                    "https://open.tiktokapis.com/v2/oauth/token/",
+                    data={
+                        "client_key": settings.TIKTOK_CLIENT_KEY,
+                        "client_secret": settings.TIKTOK_CLIENT_SECRET,
+                        "code": code,
+                        "grant_type": "authorization_code",
+                        "redirect_uri": target_redirect,
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
 
             if token_resp.status_code != 200:
                 logger.error("TikTok token exchange failed: %s %s", token_resp.status_code, token_resp.text)
@@ -96,7 +146,7 @@ class TikTokPublisher(BaseSocialPublisher):
 
             try:
                 user_resp = await client.get(
-                    f"{self.USERINFO_API_URL}?fields=open_id,union_id,avatar_url,display_name,username",
+                    f"{self.userinfo_url}?fields=open_id,union_id,avatar_url,display_name,username",
                     headers={"Authorization": f"Bearer {access_token}"},
                 )
                 if user_resp.status_code == 200:
@@ -202,7 +252,7 @@ class TikTokPublisher(BaseSocialPublisher):
         try:
             async with httpx.AsyncClient(timeout=45.0) as client:
                 res = await client.post(
-                    self.VIDEO_INIT_URL,
+                    self.video_init_url,
                     json=post_payload,
                     headers={
                         "Authorization": f"Bearer {access_token}",
