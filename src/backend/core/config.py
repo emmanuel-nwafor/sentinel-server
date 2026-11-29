@@ -101,6 +101,12 @@ class Settings(BaseSettings):
         "https://dispatch-6mlh.onrender.com/api/v1/social/callback/youtube"
     )
 
+    TIKTOK_CLIENT_KEY: str = "awjdygcaapdq9hcf"
+    TIKTOK_CLIENT_SECRET: str = "SKoKr8LzdAzZtptRjAJ0Mn5KLoDToERe"
+    TIKTOK_REDIRECT_URI: str = (
+        "https://dispatch-6mlh.onrender.com/api/v1/social/callback/tiktok"
+    )
+
     model_config = SettingsConfigDict(env_file=_ENV_FILES, env_file_encoding="utf-8", extra="ignore")
 
 

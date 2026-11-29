@@ -22,6 +22,8 @@ class UpdatePostRequest(BaseModel):
     x_hashtags: Optional[List[str]] = None
     instagram_text: Optional[str] = None
     instagram_hashtags: Optional[List[str]] = None
+    tiktok_text: Optional[str] = None
+    tiktok_hashtags: Optional[List[str]] = None
     media: Optional[MediaAsset] = None
 
 
@@ -99,6 +101,8 @@ class PostDetailResponse(BaseModel):
     x_hashtags: List[str] = Field(default_factory=list)
     instagram_text: Optional[str] = None
     instagram_hashtags: List[str] = Field(default_factory=list)
+    tiktok_text: Optional[str] = None
+    tiktok_hashtags: List[str] = Field(default_factory=list)
     media: Optional[MediaAsset] = None
     publish_results: Optional[Dict[str, Any]] = None
     failure_reason: Optional[str] = None

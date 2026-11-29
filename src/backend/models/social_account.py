@@ -16,6 +16,7 @@ class SocialPlatform(str, Enum):
     X = "x"
     INSTAGRAM = "instagram"
     YOUTUBE = "youtube"
+    TIKTOK = "tiktok"
 
 
 class SocialAccountModel(Base):

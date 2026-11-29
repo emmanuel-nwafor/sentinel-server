@@ -345,6 +345,8 @@ async def browser_oauth_callback(
         target_redirect = settings.META_REDIRECT_URI
     elif resolved_platform == SocialPlatform.YOUTUBE:
         target_redirect = settings.YOUTUBE_REDIRECT_URI
+    elif resolved_platform == SocialPlatform.TIKTOK:
+        target_redirect = settings.TIKTOK_REDIRECT_URI
 
     try:
         account = await _persist_oauth_bundle(

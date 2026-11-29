@@ -52,6 +52,7 @@ def serialize_post_model(post: PostModel, user_id: Optional[uuid.UUID] = None) -
     x_dict = post.x_variant or {}
     ig_dict = post.instagram_variant or {}
     meta = post.metadata_info or {}
+    tiktok_dict = meta.get("tiktok_variant") or {}
 
     liked_user_ids = meta.get("liked_user_ids", [])
     is_liked = str(user_id) in liked_user_ids if user_id else False
@@ -67,6 +68,8 @@ def serialize_post_model(post: PostModel, user_id: Optional[uuid.UUID] = None) -
             target_platforms.append("x")
         if ig_dict.get("formatted_text"):
             target_platforms.append("instagram")
+        if tiktok_dict.get("formatted_text"):
+            target_platforms.append("tiktok")
 
     return PostDetailResponse(
         id=str(post.id),
@@ -81,6 +84,8 @@ def serialize_post_model(post: PostModel, user_id: Optional[uuid.UUID] = None) -
         x_hashtags=x_dict.get("hashtags", []),
         instagram_text=ig_dict.get("formatted_text"),
         instagram_hashtags=ig_dict.get("hashtags", []),
+        tiktok_text=tiktok_dict.get("formatted_text") or (post.original_prompt if "tiktok" in target_platforms else None),
+        tiktok_hashtags=tiktok_dict.get("hashtags", []),
         media=post.media,
         publish_results=post.publish_results,
         failure_reason=post.failure_reason,
@@ -680,6 +685,16 @@ async def update_post_draft(
         if update_data.instagram_hashtags is not None:
             ig_dict["hashtags"] = update_data.instagram_hashtags
         post.instagram_variant = ig_dict
+
+    if update_data.tiktok_text is not None or update_data.tiktok_hashtags is not None:
+        meta_dict = dict(post.metadata_info or {})
+        tiktok_dict = dict(meta_dict.get("tiktok_variant") or {})
+        if update_data.tiktok_text is not None:
+            tiktok_dict["formatted_text"] = update_data.tiktok_text
+        if update_data.tiktok_hashtags is not None:
+            tiktok_dict["hashtags"] = update_data.tiktok_hashtags
+        meta_dict["tiktok_variant"] = tiktok_dict
+        post.metadata_info = meta_dict
 
     if update_data.media is not None:
         post.media = update_data.media.model_dump()
