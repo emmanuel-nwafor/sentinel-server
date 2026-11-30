@@ -288,26 +288,37 @@ class LinkedInPublisher(BaseSocialPublisher):
         if not instructions or not video_urn:
             raise SocialPublishError("LinkedIn video init response missing uploadInstructions or video URN.")
 
-        upload_url = instructions[0].get("uploadUrl")
+        # 3. Pre-signed S3 multi-part chunked upload: DO NOT pass Authorization header
+        uploaded_part_ids: List[str] = []
+        for idx, instr in enumerate(instructions):
+            part_url = instr.get("uploadUrl")
+            first_byte = instr.get("firstByte", 0)
+            last_byte = instr.get("lastByte", file_size_bytes - 1)
+            chunk = video_bytes[first_byte : last_byte + 1] if len(instructions) > 1 else video_bytes
 
-        # 3. Pre-signed S3 upload: DO NOT pass Authorization header
-        put_resp = await client.put(
-            upload_url,
-            content=video_bytes,
-            headers={
-                "Content-Type": content_type or "video/mp4",
-            },
-        )
-        if put_resp.status_code >= 400:
-            raise SocialPublishError(
-                f"LinkedIn binary video upload failed ({put_resp.status_code}): {put_resp.text}"
+            if not part_url:
+                raise SocialPublishError(f"LinkedIn video upload instruction {idx} missing uploadUrl.")
+
+            put_resp = await client.put(
+                part_url,
+                content=chunk,
+                headers={
+                    "Content-Type": content_type or "video/mp4",
+                },
             )
+            if put_resp.status_code >= 400:
+                raise SocialPublishError(
+                    f"LinkedIn binary video upload chunk {idx + 1}/{len(instructions)} failed ({put_resp.status_code}): {put_resp.text}"
+                )
 
-        etag = put_resp.headers.get("etag") or put_resp.headers.get("ETag") or ""
-        etag_clean = etag.strip('"')
+            etag = put_resp.headers.get("etag") or put_resp.headers.get("ETag") or ""
+            etag_clean = etag.strip('"')
+            if etag_clean:
+                uploaded_part_ids.append(etag_clean)
 
         # 4. Finalize video upload with LinkedIn Videos API
         finalize_url = "https://api.linkedin.com/rest/videos?action=finalizeUpload"
+        fin_resp = None
         for ver in versions:
             fin_resp = await client.post(
                 finalize_url,
@@ -316,7 +327,7 @@ class LinkedInPublisher(BaseSocialPublisher):
                     "finalizeUploadRequest": {
                         "video": video_urn,
                         "uploadToken": upload_token,
-                        "uploadedPartIds": [etag_clean] if etag_clean else [],
+                        "uploadedPartIds": uploaded_part_ids,
                     }
                 },
             )
@@ -324,7 +335,37 @@ class LinkedInPublisher(BaseSocialPublisher):
                 continue
             break
 
-        logger.info("LinkedIn video asset initialized and finalized: %s", video_urn)
+        if not fin_resp or fin_resp.status_code >= 400:
+            err_text = fin_resp.text if fin_resp else "No response"
+            err_code = fin_resp.status_code if fin_resp else 500
+            raise SocialPublishError(f"LinkedIn video finalizeUpload failed ({err_code}): {err_text}")
+
+        # 5. Poll briefly until LinkedIn finishes transcoding video_urn to AVAILABLE (up to ~24s)
+        import asyncio
+        from urllib.parse import quote
+        encoded_video_urn = quote(video_urn, safe="")
+        status_url = f"https://api.linkedin.com/rest/videos/{encoded_video_urn}"
+        for _ in range(12):
+            await asyncio.sleep(2)
+            try:
+                for ver in versions:
+                    st_resp = await client.get(status_url, headers=self._rest_headers(access_token, version=ver))
+                    if st_resp.status_code == 426 and "NONEXISTENT_VERSION" in st_resp.text:
+                        continue
+                    if st_resp.status_code == 200:
+                        vid_status = (st_resp.json().get("status") or "").upper()
+                        if vid_status == "AVAILABLE":
+                            logger.info("LinkedIn video asset is AVAILABLE: %s", video_urn)
+                            return video_urn
+                        if vid_status in ("PROCESSING_FAILED", "FAILED"):
+                            raise SocialPublishError(f"LinkedIn video processing failed: {st_resp.text}")
+                    break
+            except SocialPublishError:
+                raise
+            except Exception as poll_err:
+                logger.warning("LinkedIn video status poll notice: %s", poll_err)
+
+        logger.info("LinkedIn video asset finalized (proceeding to publish): %s", video_urn)
         return video_urn
 
     async def publish(
@@ -380,7 +421,7 @@ class LinkedInPublisher(BaseSocialPublisher):
 
         last_error = None
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             if media and media.get("url"):
                 media_type = media.get("type", "image")
                 if media_type == "video":
