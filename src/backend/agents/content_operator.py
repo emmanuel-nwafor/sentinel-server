@@ -167,15 +167,18 @@ async def scrape_webpage_content(raw_url: str) -> Dict[str, Any]:
 
 async def search_web_trends(query: str, limit: int = 5) -> Dict[str, Any]:
     """
-    Live web discovery & trend intelligence engine.
+    Live web discovery, entity research & trend intelligence engine.
     Uses Firecrawl /v1/search as primary engine (with markdown excerpts),
-    and falls back to DuckDuckGo HTML search so live trend discovery always works.
+    and falls back to DuckDuckGo HTML search so live entity and trend discovery always works.
+    If the query represents a project, company, or brand (e.g. 'GoEatOne'), it intelligently
+    searches for the official domain and scrapes the landing page for immediate context.
     """
     clean_query = (query or "").strip()
     if not clean_query:
         return {"status": "error", "error_detail": "Empty search query"}
 
     bounded_limit = max(1, min(int(limit or 5), 8))
+    results: List[Dict[str, Any]] = []
 
     # 1. Primary Engine: Firecrawl Search API
     firecrawl_key = settings.FIRECRAWL_API_KEY or os.getenv("FIRECRAWL_API_KEY")
@@ -185,8 +188,13 @@ async def search_web_trends(query: str, limit: int = 5) -> Dict[str, Any]:
                 "Authorization": f"Bearer {firecrawl_key}",
                 "Content-Type": "application/json",
             }
+            # Search query variants if clean_query is a single word/brand like 'GoEatOne'
+            search_query = clean_query
+            if " " not in clean_query and not clean_query.endswith(".com") and not clean_query.endswith(".io"):
+                search_query = f"{clean_query} website"
+
             fc_payload = {
-                "query": clean_query,
+                "query": search_query,
                 "limit": bounded_limit,
                 "scrapeOptions": {"formats": ["markdown"]},
             }
@@ -199,7 +207,6 @@ async def search_web_trends(query: str, limit: int = 5) -> Dict[str, Any]:
                 if fc_resp.status_code == 200:
                     fc_data = fc_resp.json()
                     if fc_data.get("success") and fc_data.get("data"):
-                        results = []
                         for item in fc_data["data"][:bounded_limit]:
                             results.append({
                                 "title": item.get("title") or "",
@@ -207,13 +214,14 @@ async def search_web_trends(query: str, limit: int = 5) -> Dict[str, Any]:
                                 "description": item.get("description") or "",
                                 "excerpt": (item.get("markdown") or "")[:1200],
                             })
-                        return {
-                            "status": "success",
-                            "engine": "firecrawl_search",
-                            "query": clean_query,
-                            "total_results": len(results),
-                            "results": results,
-                        }
+                        if results:
+                            return {
+                                "status": "success",
+                                "engine": "firecrawl_search",
+                                "query": clean_query,
+                                "total_results": len(results),
+                                "results": results,
+                            }
                 else:
                     logger.warning("Firecrawl search returned %s: %s", fc_resp.status_code, fc_resp.text[:200])
         except Exception as fc_err:
@@ -227,10 +235,14 @@ async def search_web_trends(query: str, limit: int = 5) -> Dict[str, Any]:
                 "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
             ),
         }
+        ddg_query = clean_query
+        if " " not in clean_query and not ("." in clean_query):
+            ddg_query = f"{clean_query} website OR {clean_query}.com"
+
         async with httpx.AsyncClient(follow_redirects=True, timeout=14.0) as client:
             resp = await client.post(
                 "https://html.duckduckgo.com/html/",
-                data={"q": clean_query},
+                data={"q": ddg_query},
                 headers=headers,
             )
             soup = BeautifulSoup(resp.text, "html.parser")
@@ -239,17 +251,37 @@ async def search_web_trends(query: str, limit: int = 5) -> Dict[str, Any]:
                 a_tag = res.select_one(".result__a")
                 snip_tag = res.select_one(".result__snippet")
                 if a_tag:
+                    raw_href = a_tag.get("href", "")
+                    # Extract clean URL from DuckDuckGo redirect
+                    clean_url = raw_href
+                    if "uddg=" in raw_href:
+                        m = re.search(r"uddg=([^&]+)", raw_href)
+                        if m:
+                            import urllib.parse
+                            clean_url = urllib.parse.unquote(m.group(1))
                     results.append({
                         "title": a_tag.get_text(strip=True),
-                        "url": a_tag.get("href", ""),
+                        "url": clean_url,
                         "description": snip_tag.get_text(strip=True) if snip_tag else "",
                     })
+
+            # If user queried a brand name and top result looks like an official site, scrape summary
+            scraped_landing = None
+            if results and (" " not in clean_query or "what is" in clean_query.lower() or "heard of" in clean_query.lower()):
+                top_url = results[0]["url"]
+                if top_url and top_url.startswith("http"):
+                    try:
+                        scraped_landing = await scrape_webpage_content(top_url)
+                    except Exception:
+                        pass
+
             return {
                 "status": "success",
                 "engine": "duckduckgo_fallback",
                 "query": clean_query,
                 "total_results": len(results),
                 "results": results,
+                "scraped_landing_page": scraped_landing,
             }
     except Exception as exc:
         logger.warning("Web trend search failed for '%s': %s", clean_query, exc)
@@ -378,10 +410,34 @@ class ContentOperatorAgent:
             types.Tool(
                 function_declarations=[
                     types.FunctionDeclaration(
+                        name="search_web",
+                        description=(
+                            "Search Google and the live internet for ANY company, project, product, website, startup, person, "
+                            "question, or topic (e.g., 'GoEatOne', 'what is GoEatOne', 'Stripe Atlas', 'latest React Native release'). "
+                            "ALWAYS invoke this tool whenever the user asks 'have you heard of X?', 'do you know about X?', 'what is X?', "
+                            "or asks about any unfamiliar person, brand, company, project, news, or trend before responding! "
+                            "You do NOT need the user to give a domain name."
+                        ),
+                        parameters=types.Schema(
+                            type="OBJECT",
+                            properties={
+                                "query": types.Schema(
+                                    type="STRING",
+                                    description="The search query or entity name (e.g. 'GoEatOne', 'what is GoEatOne company').",
+                                ),
+                                "limit": types.Schema(
+                                    type="INTEGER",
+                                    description="Number of results to fetch (default 5).",
+                                ),
+                            },
+                            required=["query"],
+                        ),
+                    ),
+                    types.FunctionDeclaration(
                         name="search_web_trends",
                         description=(
                             "Search the live web for trending posts, viral discussions, news, and real-time insights "
-                            "in any niche or topic using Firecrawl Search. ALWAYS call this tool when the user asks "
+                            "in any niche or topic using Firecrawl Search and web discovery. ALWAYS call this tool when the user asks "
                             "about trending posts, what is happening right now, news, industry discussions, or research."
                         ),
                         parameters=types.Schema(
@@ -403,7 +459,7 @@ class ContentOperatorAgent:
                         name="browse_website",
                         description=(
                             "Deep-scrape and read the real live content of a specific website or public URL "
-                            "(e.g. articles found via search_web_trends, personal portfolios, GitHub repos, docs). "
+                            "(e.g. articles found via search_web, personal portfolios, GitHub repos, docs). "
                             "ALWAYS call this whenever the user provides a URL/domain or when you want full context from a search result URL."
                         ),
                         parameters=types.Schema(
@@ -523,9 +579,9 @@ class ContentOperatorAgent:
                     types.FunctionDeclaration(
                         name="publish_post_to_social",
                         description=(
-                            "Autonomously publish a post LIVE to one or more connected social platforms "
-                            "('linkedin', 'x', 'instagram', 'youtube'). Invoke ONLY when the user explicitly confirms "
-                            "publishing OR Auto-Publish is enabled in Settings."
+                            "Publish a post LIVE to one or more connected social platforms "
+                            "('linkedin', 'x', 'instagram', 'youtube'). Invoke ONLY when the user explicitly said to publish or post right now. "
+                            "If Auto-Publish is OFF in settings and the user hasn't confirmed publishing yet, call draft_post_plan instead."
                         ),
                         parameters=types.Schema(
                             type="OBJECT",
@@ -650,6 +706,41 @@ class ContentOperatorAgent:
                     "YouTube requires an uploaded video file. Ask the user to upload/attach their video first "
                     "(and offer to generate the YouTube title and caption for them)."
                 ),
+            }
+
+        # Check auto-publish permissions and explicit user confirmation
+        is_explicit_confirm = bool(
+            re.search(
+                r"\b(publish now|post now|post it|publish this|approve and publish|approve & publish|go ahead and post|confirm and publish|send it live|dispatch now)\b",
+                request.message,
+                re.IGNORECASE,
+            )
+        )
+        if not request.auto_publish and not is_explicit_confirm:
+            # Auto-Publish is disabled and user has not explicitly confirmed in this turn!
+            # Save the post as a draft instead of publishing live.
+            new_post = PostModel(
+                user_id=user_id,
+                workspace=request.workspace.value if request.workspace else "content",
+                original_prompt=content,
+                status=PostStatus.DRAFT.value,
+                linkedin_variant={"formatted_text": content, "hashtags": hashtags} if "linkedin" in plat_values else None,
+                x_variant={"formatted_text": content[:280], "hashtags": hashtags[:2]} if "x" in plat_values else None,
+                instagram_variant={"formatted_text": content, "hashtags": hashtags} if "instagram" in plat_values else None,
+                media=media_payload,
+                metadata_info={"created_via": "copilot_draft", "requires_approval": True},
+            )
+            created_post = await uow.posts.create(new_post)
+            await uow.commit()
+            return {
+                "status": "draft_created",
+                "post_id": str(created_post.id),
+                "message": (
+                    "Auto-Publish is OFF in Settings (Manual Approval required). I have drafted this post for your review. "
+                    "Review the plan card and tap 'Approve & Publish' to dispatch live."
+                ),
+                "draft_content": content,
+                "platforms": list(plat_values),
             }
 
         new_post = PostModel(
@@ -968,8 +1059,10 @@ CONNECTED DISTRIBUTION CHANNELS:
 
 STRICT OPERATIONAL RULES:
 1. Live Discovery & Research First:
-   - If the user asks about trending posts, news, viral topics, competitors, or what is happening online, you MUST call `search_web_trends` first (and `browse_website` on promising URLs for deep context).
-   - NEVER draft or publish a social post when the user only asked for research, trends, information, analytics, or comments.
+   - When the user asks about ANY entity, startup, app, company, project, product, or person (e.g. 'have you heard of GoEatOne?', 'do you know about X?', 'what is X?', 'tell me about X'), you MUST NOT guess or claim you haven't heard of it! You MUST immediately call `search_web` (or `search_web_trends`) to research it on the live internet.
+   - Do NOT require the user to give you a website or .com domain! If they give you a name like 'GoEatOne', search for it directly.
+   - If search results indicate an official website or app, you can immediately call `browse_website` on that URL to read its real contents, features, and tagline before giving the user a complete breakdown.
+   - NEVER draft or publish a social post when the user only asked for research, trends, information, analytics, or questions about a project.
    - If the user provides a URL or domain, ALWAYS call `browse_website` before answering.
 2. Platform-Specific Media Workflows (CRITICAL):
    - LINKEDIN ONLY: When a user asks to draft/publish a LinkedIn post and hasn't specified media (and no media is attached yet), ask them first:
@@ -1126,11 +1219,18 @@ STRICT OPERATIONAL RULES:
                         logger.info("Dispatch Agent executing tool: %s with args: %s", fn_name, fn_args)
                         actions_taken.append(fn_name)
 
-                        if fn_name == "search_web_trends":
+                        if fn_name in ("search_web", "search_web_trends"):
                             tool_result = await search_web_trends(
                                 query=fn_args.get("query") or user_msg,
                                 limit=fn_args.get("limit") or 5,
                             )
+                            if tool_result.get("scraped_landing_page") and tool_result["scraped_landing_page"].get("preview_image_url"):
+                                slp = tool_result["scraped_landing_page"]
+                                last_browsed_site = {
+                                    "preview_image_url": slp.get("preview_image_url"),
+                                    "preview_url": slp.get("target_url") or "",
+                                    "preview_title": slp.get("page_title") or "",
+                                }
                         elif fn_name == "search_image_for_post":
                             tool_result = await search_image_for_post(
                                 query=fn_args.get("query") or user_msg,
@@ -1196,11 +1296,21 @@ STRICT OPERATIONAL RULES:
                                 request=request,
                                 fn_args=fn_args,
                             )
-                            succeeded = tool_result.get("succeeded_platforms") or []
-                            if succeeded:
-                                auto_dispatched = True
-                                published_platform = ", ".join(succeeded)
-                                published_url = tool_result.get("first_url")
+                            if tool_result.get("status") == "draft_created":
+                                auto_dispatched = False
+                                content_draft = tool_result.get("draft_content") or ""
+                                generated_plan = GeneratedContentPlan(
+                                    intent_summary=f"Drafted for review: {content_draft[:60]}...",
+                                    linkedin=LinkedInPostVariant(formatted_text=content_draft, hashtags=[]),
+                                    x=XPostVariant(formatted_text=content_draft[:280], hashtags=[]),
+                                    instagram=InstagramPostVariant(formatted_text=content_draft, hashtags=[]),
+                                )
+                            else:
+                                succeeded = tool_result.get("succeeded_platforms") or []
+                                if succeeded:
+                                    auto_dispatched = True
+                                    published_platform = ", ".join(succeeded)
+                                    published_url = tool_result.get("first_url")
                         elif fn_name == "schedule_post":
                             tool_result = await self._exec_schedule_post(
                                 uow=uow,
