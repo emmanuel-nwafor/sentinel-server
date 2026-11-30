@@ -132,6 +132,7 @@ class CopilotChatResponse(BaseModel):
     preview_image_url: Optional[str] = Field(None, description="Visual screenshot or banner of scraped website for live validation")
     preview_url: Optional[str] = Field(None, description="Direct target URL of scraped website")
     preview_title: Optional[str] = Field(None, description="Page title of scraped website")
+    found_image_url: Optional[str] = Field(None, description="Public image URL found autonomously by the agent for the post")
     actions_taken: List[str] = Field(
         default_factory=list,
         description="Ordered trace of autonomous tool actions executed during this turn",

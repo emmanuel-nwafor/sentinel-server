@@ -13,6 +13,7 @@ from backend.tools.publishers.x_twitter import XPublisher
 from backend.tools.publishers.instagram import InstagramPublisher
 from backend.tools.publishers.youtube import YouTubePublisher
 from backend.tools.publishers.tiktok import TikTokPublisher
+from backend.tools.publishers.threads import ThreadsPublisher
 from backend.unit_of_work.base import IUnitOfWork
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,7 @@ class PublisherFactory:
         SocialPlatform.INSTAGRAM: InstagramPublisher(),
         SocialPlatform.YOUTUBE: YouTubePublisher(),
         SocialPlatform.TIKTOK: TikTokPublisher(),
+        SocialPlatform.THREADS: ThreadsPublisher(),
     }
 
     @classmethod
@@ -57,6 +59,7 @@ class SocialPublishingService:
             SocialPlatform.INSTAGRAM: post.instagram_variant,
             SocialPlatform.YOUTUBE: post.linkedin_variant or post.x_variant or post.instagram_variant,
             SocialPlatform.TIKTOK: (post.metadata_info or {}).get("tiktok_variant") or post.instagram_variant or post.x_variant or post.linkedin_variant,
+            SocialPlatform.THREADS: (post.metadata_info or {}).get("threads_variant") or post.x_variant or post.linkedin_variant,
         }
         variant = variant_map.get(platform) or {}
         text = (variant.get("formatted_text") or "").strip()

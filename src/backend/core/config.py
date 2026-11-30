@@ -108,6 +108,12 @@ class Settings(BaseSettings):
     )
     TIKTOK_IS_SANDBOX: bool = True
 
+    THREADS_APP_ID: str = ""
+    THREADS_APP_SECRET: str = ""
+    THREADS_REDIRECT_URI: str = (
+        "https://dispatch-6mlh.onrender.com/api/v1/social/callback/threads"
+    )
+
     model_config = SettingsConfigDict(env_file=_ENV_FILES, env_file_encoding="utf-8", extra="ignore")
 
 

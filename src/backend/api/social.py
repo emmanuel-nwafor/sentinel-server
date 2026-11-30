@@ -194,6 +194,8 @@ def _render_oauth_callback_html(
         if "x" in platform_name.lower()
         else "#FF0000"
         if "youtube" in platform_name.lower()
+        else "#000000"
+        if "tiktok" in platform_name.lower() or "threads" in platform_name.lower()
         else "#E1306C"
     )
     is_ok = status == "success"
@@ -347,6 +349,8 @@ async def browser_oauth_callback(
         target_redirect = settings.YOUTUBE_REDIRECT_URI
     elif resolved_platform == SocialPlatform.TIKTOK:
         target_redirect = settings.TIKTOK_REDIRECT_URI
+    elif resolved_platform == SocialPlatform.THREADS:
+        target_redirect = settings.THREADS_REDIRECT_URI
 
     try:
         account = await _persist_oauth_bundle(

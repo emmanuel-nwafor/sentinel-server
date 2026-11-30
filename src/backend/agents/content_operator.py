@@ -1042,6 +1042,7 @@ STRICT OPERATIONAL RULES:
         last_error = None
         for model_name in models_to_try:
             last_browsed_site: Dict[str, Any] = {}
+            last_found_image_url: Optional[str] = None
             generated_plan: Optional[GeneratedContentPlan] = None
             actions_taken: List[str] = []
             auto_dispatched = False
@@ -1113,6 +1114,7 @@ STRICT OPERATIONAL RULES:
                             preview_image_url=last_browsed_site.get("preview_image_url"),
                             preview_url=last_browsed_site.get("preview_url"),
                             preview_title=last_browsed_site.get("preview_title"),
+                            found_image_url=last_found_image_url,
                             actions_taken=actions_taken,
                         )
 
@@ -1133,6 +1135,8 @@ STRICT OPERATIONAL RULES:
                             tool_result = await search_image_for_post(
                                 query=fn_args.get("query") or user_msg,
                             )
+                            if tool_result.get("status") == "success" and tool_result.get("image_url"):
+                                last_found_image_url = tool_result.get("image_url")
                         elif fn_name == "browse_website":
                             url_to_browse = fn_args.get("url") or user_msg
                             tool_result = await scrape_webpage_content(url_to_browse)
