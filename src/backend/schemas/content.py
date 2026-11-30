@@ -112,6 +112,10 @@ class CopilotChatRequest(BaseModel):
     connected_platforms: List[str] = Field(default_factory=list)
     brand_voice_id: Optional[str] = None
     media_url: Optional[str] = Field(None, description="Optional public URL of image/media to analyze")
+    auto_publish: bool = Field(
+        default=False,
+        description="Whether the user has enabled autonomous publishing without confirmation in Settings",
+    )
     conversation_history: List[ChatHistoryMessage] = Field(
         default_factory=list, description="Recent conversation turns for contextual multi-turn reasoning"
     )

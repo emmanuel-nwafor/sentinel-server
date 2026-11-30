@@ -215,7 +215,7 @@ async def copilot_chat(
         "post for me", "automatically publish", "dispatch to", "auto publish",
         "post directly",
     ]
-    should_auto_publish = any(t in msg_lower for t in auto_publish_triggers)
+    should_auto_publish = bool(request.auto_publish) and any(t in msg_lower for t in auto_publish_triggers)
 
     if should_auto_publish and res.plan and not res.auto_dispatched:
         target_plat = "linkedin"

@@ -260,6 +260,98 @@ async def search_web_trends(query: str, limit: int = 5) -> Dict[str, Any]:
         }
 
 
+async def search_image_for_post(query: str) -> Dict[str, Any]:
+    """
+    Search the internet for a real, publicly accessible image suitable for a LinkedIn post.
+    Uses Firecrawl Search + og:image extraction, with Wikimedia Commons API fallback.
+    """
+    clean_query = (query or "").strip()
+    if not clean_query:
+        return {"status": "error", "error_detail": "Image search query is required."}
+
+    async def _is_valid_image(img_url: str) -> bool:
+        if not img_url or not img_url.startswith("http"):
+            return False
+        if any(bad in img_url.lower() for bad in (".svg", "favicon", "logo", "1x1", "pixel")):
+            return False
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=6.0) as client:
+                r = await client.head(img_url)
+                if r.status_code >= 400:
+                    r = await client.get(img_url, headers={"Range": "bytes=0-1024"})
+                ctype = (r.headers.get("content-type") or "").lower()
+                return r.status_code < 400 and ctype.startswith("image/")
+        except Exception:
+            return False
+
+    # 1. Try Firecrawl Search and extract og:image / markdown image
+    firecrawl_key = settings.FIRECRAWL_API_KEY or os.getenv("FIRECRAWL_API_KEY")
+    if firecrawl_key:
+        try:
+            async with httpx.AsyncClient(timeout=18.0) as client:
+                fc_resp = await client.post(
+                    "https://api.firecrawl.dev/v1/search",
+                    json={"query": clean_query, "limit": 4, "scrapeOptions": {"formats": ["markdown"]}},
+                    headers={"Authorization": f"Bearer {firecrawl_key}", "Content-Type": "application/json"},
+                )
+                if fc_resp.status_code == 200:
+                    items = (fc_resp.json() or {}).get("data") or []
+                    for item in items:
+                        meta = item.get("metadata") or {}
+                        candidate = meta.get("og:image") or meta.get("twitter:image") or meta.get("image")
+                        if not candidate and item.get("markdown"):
+                            m = re.search(r"!\[[^\]]*\]\((https?://[^\s)]+)\)", item["markdown"])
+                            if m:
+                                candidate = m.group(1)
+                        if candidate and await _is_valid_image(candidate):
+                            return {
+                                "status": "success",
+                                "engine": "firecrawl_image",
+                                "image_url": candidate,
+                                "source_url": item.get("url") or "",
+                                "title": item.get("title") or clean_query,
+                            }
+        except Exception as exc:
+            logger.warning("Firecrawl image search notice: %s", exc)
+
+    # 2. Fallback: Wikimedia Commons open image search
+    try:
+        params = {
+            "action": "query",
+            "generator": "search",
+            "gsrnamespace": "6",
+            "gsrsearch": clean_query,
+            "gsrlimit": "6",
+            "prop": "imageinfo",
+            "iiprop": "url|mime",
+            "format": "json",
+        }
+        headers = {"User-Agent": "DispatchAgent/2.0 (https://dispatch.emstack.online)"}
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get("https://commons.wikimedia.org/w/api.php", params=params, headers=headers)
+            if resp.status_code == 200:
+                pages = ((resp.json() or {}).get("query") or {}).get("pages") or {}
+                for page in pages.values():
+                    info = (page.get("imageinfo") or [{}])[0]
+                    url = info.get("url") or ""
+                    mime = (info.get("mime") or "").lower()
+                    if url and mime in ("image/jpeg", "image/png", "image/webp"):
+                        return {
+                            "status": "success",
+                            "engine": "wikimedia_commons",
+                            "image_url": url,
+                            "source_url": info.get("descriptionurl") or url,
+                            "title": page.get("title") or clean_query,
+                        }
+    except Exception as exc:
+        logger.warning("Wikimedia image search notice: %s", exc)
+
+    return {
+        "status": "error",
+        "error_detail": f"No suitable public image found for '{clean_query}'. Ask the user to upload one.",
+    }
+
+
 class ContentOperatorAgent:
     """
     Dispatch Autonomous Content & Social Operator Agent:
@@ -411,11 +503,29 @@ class ContentOperatorAgent:
                         ),
                     ),
                     types.FunctionDeclaration(
+                        name="search_image_for_post",
+                        description=(
+                            "Search the internet for a real, public image URL to attach to a LinkedIn post. "
+                            "Use ONLY for LinkedIn when the user chooses Text + Image and asks you to automatically "
+                            "find and attach an image from the internet."
+                        ),
+                        parameters=types.Schema(
+                            type="OBJECT",
+                            properties={
+                                "query": types.Schema(
+                                    type="STRING",
+                                    description="Descriptive image search query matching the LinkedIn post topic.",
+                                ),
+                            },
+                            required=["query"],
+                        ),
+                    ),
+                    types.FunctionDeclaration(
                         name="publish_post_to_social",
                         description=(
                             "Autonomously publish a post LIVE to one or more connected social platforms "
-                            "('linkedin', 'x', 'instagram', 'youtube'). Invoke ONLY when the user explicitly commands "
-                            "you to post, publish, auto-post, or dispatch."
+                            "('linkedin', 'x', 'instagram', 'youtube'). Invoke ONLY when the user explicitly confirms "
+                            "publishing OR Auto-Publish is enabled in Settings."
                         ),
                         parameters=types.Schema(
                             type="OBJECT",
@@ -433,6 +543,10 @@ class ContentOperatorAgent:
                                     type="ARRAY",
                                     items=types.Schema(type="STRING"),
                                     description="Optional list of relevant hashtags.",
+                                ),
+                                "image_url": types.Schema(
+                                    type="STRING",
+                                    description="Optional public image URL (e.g. from search_image_for_post) to attach to the post.",
                                 ),
                             },
                             required=["platforms", "content"],
@@ -525,8 +639,18 @@ class ContentOperatorAgent:
         if not content:
             return {"status": "error", "error": "Post content cannot be empty."}
 
-        media_payload = self._build_media_payload(request.media_url)
+        effective_media_url = fn_args.get("image_url") or request.media_url
+        media_payload = self._build_media_payload(effective_media_url)
         plat_values = {p.value for p in target_platforms}
+
+        if "youtube" in plat_values and (not media_payload or media_payload.get("type") != "video"):
+            return {
+                "status": "error",
+                "error": (
+                    "YouTube requires an uploaded video file. Ask the user to upload/attach their video first "
+                    "(and offer to generate the YouTube title and caption for them)."
+                ),
+            }
 
         new_post = PostModel(
             user_id=user_id,
@@ -812,6 +936,17 @@ class ContentOperatorAgent:
             else "Not connected"
         )
 
+        auto_publish_rule = (
+            "AUTO-PUBLISH SETTING: ON — When the user commands you to draft and publish, you may call `publish_post_to_social` directly once media requirements are satisfied."
+            if request.auto_publish
+            else "AUTO-PUBLISH SETTING: OFF — You MUST ask the user for confirmation (showing the target platform and final copy) BEFORE calling `publish_post_to_social`, UNLESS the user is explicitly confirming in this message (e.g., 'Yes, publish now', 'Approve & Publish', 'Go ahead and post')."
+        )
+        attached_media_note = (
+            f"ATTACHED MEDIA IN THIS TURN: {request.media_url}"
+            if request.media_url
+            else "ATTACHED MEDIA IN THIS TURN: None"
+        )
+
         system_instruction = f"""
 You are Dispatch's Autonomous Social Operations Agent for {user_name}.
 You are NOT a passive chatbot. NEVER invent, guess, or fabricate trending topics, analytics, URLs, or profile details.
@@ -825,6 +960,8 @@ CREATOR IDENTITY & BRAND CONTEXT:
 • Core Skills: {skills_str if skills_str else "Software Engineering, AI Systems"}
 • Verified LinkedIn: {li_info}
 • Verified 𝕏: {x_info}
+• {attached_media_note}
+• {auto_publish_rule}
 
 CONNECTED DISTRIBUTION CHANNELS:
 {profiles_str}
@@ -834,19 +971,25 @@ STRICT OPERATIONAL RULES:
    - If the user asks about trending posts, news, viral topics, competitors, or what is happening online, you MUST call `search_web_trends` first (and `browse_website` on promising URLs for deep context).
    - NEVER draft or publish a social post when the user only asked for research, trends, information, analytics, or comments.
    - If the user provides a URL or domain, ALWAYS call `browse_website` before answering.
-2. Workspace & Engagement Tools:
+2. Platform-Specific Media Workflows (CRITICAL):
+   - LINKEDIN ONLY: When a user asks to draft/publish a LinkedIn post and hasn't specified media (and no media is attached yet), ask them first:
+     1) Do they want Text only, Text + Image, or Text + Video?
+     2) If they choose Text + Image or Text + Video: let them know they can upload/attach their own media using the + button, OR (for images) ask if they want you to search the internet and attach a relevant image automatically.
+     3) If they ask you to find an image automatically for LinkedIn, call `search_image_for_post` first and pass its `image_url` to `publish_post_to_social`.
+   - YOUTUBE ONLY: YouTube requires the user to upload their own video first. If the user asks to upload/publish to YouTube and ATTACHED MEDIA IN THIS TURN is None (or not a video), DO NOT attempt to publish. Tell them to upload/attach their video first, and offer to generate the YouTube title and caption/description for them (or let them type their own).
+3. Workspace & Engagement Tools:
    - Call `get_connected_accounts_info` when checking channel availability before publishing.
    - Call `get_user_recent_posts` when asked about past posts or performance.
    - Call `get_post_comments` when asked about comments or audience feedback; call `reply_to_comment` when asked to reply to a comment.
-3. Drafting vs. Autonomous Publishing / Scheduling:
+4. Confirmation, Drafting & Publishing:
    - Call `draft_post_plan` ONLY when the user wants to draft/compose posts for review.
-   - Call `publish_post_to_social` ONLY when the user explicitly commands you to post, publish, auto-post, or dispatch live to LinkedIn, 𝕏, Instagram, or YouTube.
-   - Call `schedule_post` ONLY when the user asks to schedule a post for a future date/time.
-   - You can chain multiple tools in sequence (e.g. search_web_trends -> browse_website -> publish_post_to_social) in one request.
-4. Strict Formatting:
+   - Respect the AUTO-PUBLISH SETTING above before calling `publish_post_to_social`.
+   - Call `schedule_post` when the user asks to schedule a post for a future date/time.
+5. Strict Formatting:
    - NEVER output raw markdown heading hashes (#, ##, ###) or horizontal dividers (---, ***).
    - NEVER clutter text with bold asterisks (**). Use clean capitalized section headers on their own line.
    - Format bulleted points using clean Unicode bullets (•).
+   - Always include clickable full https:// URLs when referencing live posts or sources.
 """
 
         if not self.client:
@@ -930,10 +1073,22 @@ STRICT OPERATIONAL RULES:
                         text_parts = [p.text for p in parts if p.text]
                         reply_text = clean_text_formatting(" ".join(text_parts))
 
+                        reply_lower = reply_text.lower()
                         if auto_dispatched:
                             actions = ["View published post", "Check engagement", "Draft follow-up"]
+                        elif "text only" in reply_lower and ("image" in reply_lower or "video" in reply_lower):
+                            actions = [
+                                "Text only",
+                                "Text + Image (Auto-find image)",
+                                "Text + Image (I'll upload)",
+                                "Text + Video (I'll upload)",
+                            ]
+                        elif not request.auto_publish and any(
+                            k in reply_lower for k in ("confirm", "ready to publish", "shall i publish", "want me to publish", "approve")
+                        ):
+                            actions = ["Approve & Publish now", "Edit draft", "Cancel"]
                         elif generated_plan:
-                            actions = ["⚡ Make Punchier (<280)", "🎯 Stronger Hook", "🚀 Publish to LinkedIn"]
+                            actions = ["⚡ Make Punchier (<280)", "🎯 Stronger Hook", "🚀 Approve & Publish"]
                         elif last_browsed_site or any("search" in a for a in actions_taken):
                             actions = [
                                 "Draft a post from these findings",
@@ -973,6 +1128,10 @@ STRICT OPERATIONAL RULES:
                             tool_result = await search_web_trends(
                                 query=fn_args.get("query") or user_msg,
                                 limit=fn_args.get("limit") or 5,
+                            )
+                        elif fn_name == "search_image_for_post":
+                            tool_result = await search_image_for_post(
+                                query=fn_args.get("query") or user_msg,
                             )
                         elif fn_name == "browse_website":
                             url_to_browse = fn_args.get("url") or user_msg
