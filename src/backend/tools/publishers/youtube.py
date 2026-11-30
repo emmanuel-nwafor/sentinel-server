@@ -29,6 +29,7 @@ class YouTubePublisher(BaseSocialPublisher):
     DEFAULT_SCOPES = [
         "https://www.googleapis.com/auth/youtube.readonly",
         "https://www.googleapis.com/auth/youtube.upload",
+        "https://www.googleapis.com/auth/youtube.force-ssl",
         "openid",
         "email",
         "profile",
@@ -302,6 +303,191 @@ class YouTubePublisher(BaseSocialPublisher):
             else:
                 logger.error("YouTube binary video upload failed (%s): %s", put_resp.status_code, put_resp.text)
                 raise SocialPublishError(f"YouTube binary video upload failed ({put_resp.status_code}): {put_resp.text}")
+
+    @staticmethod
+    def _format_time_ago(iso_str: Optional[str]) -> str:
+        if not iso_str:
+            return "Recently"
+        try:
+            dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            diff = (datetime.now(timezone.utc) - dt).total_seconds()
+            if diff < 3600:
+                return f"{max(1, int(diff // 60))}m ago"
+            if diff < 86400:
+                return f"{int(diff // 3600)}h ago"
+            return f"{int(diff // 86400)}d ago"
+        except Exception:
+            return "Recently"
+
+    async def fetch_video_statistics(
+        self, access_token: str, video_id: str
+    ) -> Dict[str, int]:
+        """
+        Fetch aggregate likeCount, commentCount, and viewCount for a YouTube video or Short
+        via GET /youtube/v3/videos?part=statistics&id={video_id}.
+        """
+        url = "https://www.googleapis.com/youtube/v3/videos"
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(
+                    url,
+                    params={"part": "statistics", "id": video_id},
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                if resp.status_code == 200:
+                    items = resp.json().get("items") or []
+                    if items:
+                        stats = items[0].get("statistics") or {}
+                        return {
+                            "like_count": int(stats.get("likeCount") or 0),
+                            "comment_count": int(stats.get("commentCount") or 0),
+                            "view_count": int(stats.get("viewCount") or 0),
+                        }
+                else:
+                    logger.warning("YouTube videos.list statistics returned %s: %s", resp.status_code, resp.text)
+        except Exception as e:
+            logger.warning("Failed to fetch YouTube video statistics for %s: %s", video_id, e)
+        return {}
+
+    async def fetch_comments(
+        self, access_token: str, video_id: str, max_results: int = 50
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetch comment threads and inline replies for a YouTube video or Short
+        via GET /youtube/v3/commentThreads?part=snippet,replies.
+        """
+        url = "https://www.googleapis.com/youtube/v3/commentThreads"
+        comments: List[Dict[str, Any]] = []
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.get(
+                    url,
+                    params={
+                        "part": "snippet,replies",
+                        "videoId": video_id,
+                        "maxResults": max_results,
+                        "textFormat": "plainText",
+                    },
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                if resp.status_code == 200:
+                    for item in resp.json().get("items") or []:
+                        thread_snippet = item.get("snippet") or {}
+                        top = thread_snippet.get("topLevelComment") or {}
+                        top_id = top.get("id") or item.get("id")
+                        snip = top.get("snippet") or {}
+                        author = snip.get("authorDisplayName") or "YouTube Viewer"
+                        inline_replies = []
+                        for rep in (item.get("replies") or {}).get("comments") or []:
+                            rs = rep.get("snippet") or {}
+                            r_author = rs.get("authorDisplayName") or "Creator"
+                            inline_replies.append({
+                                "id": rep.get("id"),
+                                "author_name": r_author,
+                                "author_handle": f"@{r_author.replace(' ', '').lower()[:16]}",
+                                "avatar_text": r_author[0].upper() if r_author else "Y",
+                                "time_ago": self._format_time_ago(rs.get("publishedAt")),
+                                "content": rs.get("textDisplay") or rs.get("textOriginal") or "",
+                                "likes_count": int(rs.get("likeCount") or 0),
+                                "is_liked": False,
+                            })
+
+                        comments.append({
+                            "id": top_id,
+                            "author_name": author,
+                            "author_handle": f"@{author.replace(' ', '').lower()[:16]}",
+                            "avatar_text": author[0].upper() if author else "Y",
+                            "time_ago": self._format_time_ago(snip.get("publishedAt")),
+                            "content": snip.get("textDisplay") or snip.get("textOriginal") or "",
+                            "likes_count": int(snip.get("likeCount") or 0),
+                            "is_liked": False,
+                            "can_reply": bool(thread_snippet.get("canReply", True)),
+                            "is_replied": len(inline_replies) > 0,
+                            "user_reply_text": inline_replies[-1]["content"] if inline_replies else None,
+                            "replies": inline_replies,
+                        })
+                else:
+                    logger.warning("YouTube commentThreads.list returned %s: %s", resp.status_code, resp.text)
+        except Exception as e:
+            logger.warning("Failed to fetch YouTube comments for %s: %s", video_id, e)
+        return comments
+
+    async def create_top_level_comment(
+        self,
+        access_token: str,
+        channel_id: str,
+        video_id: str,
+        text: str,
+    ) -> Optional[str]:
+        """
+        Post a top-level comment on a YouTube video or Short via POST /youtube/v3/commentThreads.
+        """
+        url = "https://www.googleapis.com/youtube/v3/commentThreads"
+        payload = {
+            "snippet": {
+                "channelId": channel_id,
+                "videoId": video_id,
+                "topLevelComment": {
+                    "snippet": {
+                        "textOriginal": text.strip(),
+                    }
+                },
+            }
+        }
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(
+                    url,
+                    params={"part": "snippet"},
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+                if resp.status_code in (200, 201):
+                    data = resp.json()
+                    return (data.get("snippet") or {}).get("topLevelComment", {}).get("id") or data.get("id")
+                logger.warning("YouTube commentThreads.insert returned %s: %s", resp.status_code, resp.text)
+        except Exception as e:
+            logger.warning("Failed to post YouTube top-level comment: %s", e)
+        return None
+
+    async def reply_to_comment(
+        self,
+        access_token: str,
+        parent_comment_id: str,
+        text: str,
+    ) -> Optional[str]:
+        """
+        Post a reply to an existing YouTube comment via POST /youtube/v3/comments.
+        """
+        url = "https://www.googleapis.com/youtube/v3/comments"
+        payload = {
+            "snippet": {
+                "parentId": parent_comment_id,
+                "textOriginal": text.strip(),
+            }
+        }
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(
+                    url,
+                    params={"part": "snippet"},
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+                if resp.status_code in (200, 201):
+                    return resp.json().get("id")
+                logger.warning("YouTube comments.insert reply returned %s: %s", resp.status_code, resp.text)
+        except Exception as e:
+            logger.warning("Failed to post YouTube comment reply: %s", e)
+        return None
 
     async def delete_post(
         self,

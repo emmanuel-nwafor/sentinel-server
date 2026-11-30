@@ -812,28 +812,20 @@ async def list_post_comments(
     comments_data = list(meta.get("audience_comments", []))
 
     # Live sync from LinkedIn Social Actions API if post has remote_post_id on LinkedIn
-    li_publish_info = (post.publish_results or {}).get("linkedin", {}) if isinstance(post.publish_results, dict) else {}
-    remote_post_id = (
-        li_publish_info.get("remote_post_id")
-        or meta.get("remote_post_id")
-        or meta.get("published_url")
-        or li_publish_info.get("post_url")
-    )
-    is_linkedin = bool(
-        li_publish_info.get("success")
-        or meta.get("published_platform") == "linkedin"
-        or post.linkedin_variant is not None
-        or (remote_post_id and "urn:li:" in str(remote_post_id))
+    # Live sync from YouTube Data API v3 if post was published to YouTube
+    yt_publish_info = (post.publish_results or {}).get("youtube", {}) if isinstance(post.publish_results, dict) else {}
+    yt_video_id = yt_publish_info.get("remote_post_id") or (
+        meta.get("remote_post_id") if meta.get("published_platform") == "youtube" else None
     )
 
-    if is_linkedin and remote_post_id:
+    if yt_video_id:
         try:
-            li_acc = await uow.social_accounts.get_by_user_and_platform(current_user.id, "linkedin")
-            if li_acc and li_acc.encrypted_access_token:
-                access_token = token_cipher.decrypt(li_acc.encrypted_access_token)
-                from backend.tools.publishers.linkedin import LinkedInPublisher
-                li_pub = LinkedInPublisher()
-                live_comments = await li_pub.fetch_comments(access_token, str(remote_post_id))
+            yt_acc = await uow.social_accounts.get_by_user_and_platform(current_user.id, "youtube")
+            if yt_acc and yt_acc.encrypted_access_token:
+                access_token = token_cipher.decrypt(yt_acc.encrypted_access_token)
+                from backend.tools.publishers.youtube import YouTubePublisher
+                yt_pub = YouTubePublisher()
+                live_comments = await yt_pub.fetch_comments(access_token, str(yt_video_id))
                 if live_comments:
                     existing_ids = {c.get("id") for c in comments_data}
                     for lc in live_comments:
@@ -842,18 +834,17 @@ async def list_post_comments(
                     meta["audience_comments"] = comments_data
                     meta["comments_count"] = len(comments_data)
 
-                # Sync reactions / likes
-                actions = await li_pub.fetch_social_actions(access_token, str(remote_post_id))
-                if actions and "total_likes" in actions:
-                    meta["likes_count"] = max(meta.get("likes_count", 0), actions["total_likes"])
-                    if actions.get("is_liked"):
-                        meta["is_liked"] = True
+                stats = await yt_pub.fetch_video_statistics(access_token, str(yt_video_id))
+                if stats:
+                    meta["likes_count"] = max(meta.get("likes_count", 0), stats.get("like_count", 0))
+                    meta["comments_count"] = max(meta.get("comments_count", 0), stats.get("comment_count", 0))
+                    meta["views_count"] = max(meta.get("views_count", 0), stats.get("view_count", 0))
 
                 post.metadata_info = meta
                 await uow.commit()
         except Exception as exc:
             import logging
-            logging.getLogger(__name__).warning("Failed to sync live LinkedIn comments: %s", exc)
+            logging.getLogger(__name__).warning("Failed to sync live YouTube comments/stats: %s", exc)
 
     # Normalize comments to ensure strict schema adherence
     normalized_comments: List[AudienceCommentItem] = []
@@ -972,47 +963,36 @@ async def add_post_comment(
     meta["comments_count"] = meta.get("comments_count", 0) + 1
     post.metadata_info = meta
 
-    # Live dispatch to LinkedIn if post was published to LinkedIn
-    li_publish_info = (post.publish_results or {}).get("linkedin", {}) if isinstance(post.publish_results, dict) else {}
-    remote_post_id = (
-        li_publish_info.get("remote_post_id")
-        or meta.get("remote_post_id")
-        or meta.get("published_url")
-        or li_publish_info.get("post_url")
+    # Live dispatch to YouTube Data API v3 if post was published to YouTube
+    yt_publish_info = (post.publish_results or {}).get("youtube", {}) if isinstance(post.publish_results, dict) else {}
+    yt_video_id = yt_publish_info.get("remote_post_id") or (
+        meta.get("remote_post_id") if meta.get("published_platform") == "youtube" else None
     )
-    is_linkedin = bool(
-        li_publish_info.get("success")
-        or meta.get("published_platform") == "linkedin"
-        or post.linkedin_variant is not None
-        or (remote_post_id and "urn:li:" in str(remote_post_id))
-    )
-    if is_linkedin and remote_post_id:
+    if yt_video_id:
         try:
-            li_acc = await uow.social_accounts.get_by_user_and_platform(current_user.id, "linkedin")
-            if li_acc and li_acc.encrypted_access_token:
-                access_token = token_cipher.decrypt(li_acc.encrypted_access_token)
-                from backend.tools.publishers.linkedin import LinkedInPublisher
-                author_urn = (
-                    li_acc.platform_account_id
-                    if li_acc.platform_account_id.startswith("urn:li:")
-                    else f"urn:li:person:{li_acc.platform_account_id}"
-                )
-                li_pub = LinkedInPublisher()
-                parent_urn = (
-                    payload.parent_comment_id
-                    if (payload.parent_comment_id and "urn:li:" in payload.parent_comment_id)
-                    else None
-                )
-                await li_pub.create_comment(
-                    access_token=access_token,
-                    author_urn=author_urn,
-                    post_urn=str(remote_post_id),
-                    text=payload.content,
-                    parent_comment_urn=parent_urn,
-                )
+            yt_acc = await uow.social_accounts.get_by_user_and_platform(current_user.id, "youtube")
+            if yt_acc and yt_acc.encrypted_access_token:
+                access_token = token_cipher.decrypt(yt_acc.encrypted_access_token)
+                from backend.tools.publishers.youtube import YouTubePublisher
+                yt_pub = YouTubePublisher()
+                if payload.parent_comment_id:
+                    await yt_pub.reply_to_comment(
+                        access_token=access_token,
+                        parent_comment_id=payload.parent_comment_id,
+                        text=payload.content,
+                    )
+                else:
+                    yt_comment_id = await yt_pub.create_top_level_comment(
+                        access_token=access_token,
+                        channel_id=yt_acc.platform_account_id,
+                        video_id=str(yt_video_id),
+                        text=payload.content,
+                    )
+                    if yt_comment_id:
+                        new_comment["id"] = yt_comment_id
         except Exception as exc:
             import logging
-            logging.getLogger(__name__).warning("Failed to dispatch live comment to LinkedIn: %s", exc)
+            logging.getLogger(__name__).warning("Failed to dispatch live comment to YouTube: %s", exc)
 
     await uow.commit()
     return new_comment
